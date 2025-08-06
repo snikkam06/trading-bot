@@ -1,0 +1,165 @@
+import kaggle
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import nltk
+from nltk.corpus import stopwords
+from nltk.stem import SnowballStemmer
+import re
+import pandas as pd
+from torch.utils.data import DataLoader, Dataset
+from torchtext.vocab import build_vocab_from_iterator
+from torch.nn.utils.rnn import pad_sequence
+from sklearn.model_selection import train_test_split
+
+import kagglehub
+
+# Download latest version
+path = kagglehub.dataset_download("naserabdullahalam/phishing-email-dataset")
+
+print("Path to dataset files:", path)
+
+nltk.download('stopwords')
+
+def preprocess_text(text):
+    text = re.sub(r'[^a-zA-Z\s]', '', text).lower()
+    tokens = text.split()
+    stop_words = set(stopwords.words('english'))
+    tokens = [word for word in tokens if word not in stop_words]
+    stemmer = SnowballStemmer('english')
+    tokens = [stemmer.stem(word) for word in tokens]
+    return tokens
+
+data = {
+    'text': [
+        "Your account has been compromised. Click here to reset.",
+        "This is an official update from your bank.",
+        "Urgent! Please verify your personal information.",
+        "Exclusive offer just for you. Click to claim your prize.",
+        "Reminder: Your appointment is scheduled for tomorrow.",
+        "Important security alert. Update your password immediately."
+    ],
+    'label': ['phishing', 'legitimate', 'phishing', 'phishing', 'legitimate', 'phishing']
+}
+
+df = pd.DataFrame(data)
+
+def yield_tokens(data_iter):
+    for text in data_iter:
+        tokens = preprocess_text(text)
+        yield tokens
+
+vocab = build_vocab_from_iterator(yield_tokens(df['text']), specials=["<unk>", "<pad>"])
+vocab.set_default_index(vocab["<unk>"])
+
+class EmailDataset(Dataset):
+    def __init__(self, texts, labels, vocab):
+        self.texts = texts
+        self.labels = labels
+        self.vocab = vocab
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        tokens = preprocess_text(self.texts[idx])
+        indices = [self.vocab[token] for token in tokens]
+        label = 1.0 if self.labels[idx] == 'phishing' else 0.0
+        return torch.tensor(indices, dtype=torch.long), torch.tensor(label, dtype=torch.float)
+
+train_texts, test_texts, train_labels, test_labels = train_test_split(
+    df['text'], df['label'], test_size=0.2, random_state=42
+)
+
+train_dataset = EmailDataset(train_texts.tolist(), train_labels.tolist(), vocab)
+test_dataset = EmailDataset(test_texts.tolist(), test_labels.tolist(), vocab)
+
+def collate_batch(batch):
+    text_list, label_list = [], []
+    for (_text, _label) in batch:
+        text_list.append(_text)
+        label_list.append(_label)
+    text_list = pad_sequence(text_list, padding_value=vocab['<pad>'])
+    label_list = torch.stack(label_list)
+    return text_list, label_list
+
+BATCH_SIZE = 2
+
+train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, collate_fn=collate_batch)
+test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, collate_fn=collate_batch)
+
+class PhishingDetector(nn.Module):
+    def __init__(self, vocab_size, embedding_dim, hidden_dim, output_dim, padding_idx):
+        super(PhishingDetector, self).__init__()
+        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=padding_idx)
+        self.fc = nn.Sequential(
+            nn.Linear(embedding_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, output_dim)
+        )
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, text):
+        embedded = self.embedding(text)
+        embedded = embedded.mean(dim=0)
+        output = self.fc(embedded)
+        return self.sigmoid(output).squeeze()
+
+INPUT_DIM = len(vocab)
+EMBEDDING_DIM = 50
+HIDDEN_DIM = 16
+OUTPUT_DIM = 1
+PADDING_IDX = vocab['<pad>']
+
+model = PhishingDetector(INPUT_DIM, EMBEDDING_DIM, HIDDEN_DIM, OUTPUT_DIM, PADDING_IDX)
+
+optimizer = optim.Adam(model.parameters())
+criterion = nn.BCELoss()
+
+NUM_EPOCHS = 100
+
+model.train()
+for epoch in range(NUM_EPOCHS):
+    epoch_loss = 0
+    for text, labels in train_loader:
+        optimizer.zero_grad()
+        predictions = model(text)
+        loss = criterion(predictions, labels)
+        loss.backward()
+        optimizer.step()
+        epoch_loss += loss.item()
+    avg_loss = epoch_loss / len(train_loader)
+    print(f'Epoch {epoch+1}, Loss: {avg_loss:.4f}')
+
+def binary_accuracy(preds, y):
+    rounded_preds = torch.round(preds)
+    correct = (rounded_preds == y).float()
+    acc = correct.sum() / len(correct)
+    return acc
+
+model.eval()
+with torch.no_grad():
+    epoch_acc = 0
+    for text, labels in test_loader:
+        predictions = model(text)
+        acc = binary_accuracy(predictions, labels)
+        epoch_acc += acc.item()
+    avg_acc = epoch_acc / len(test_loader)
+    print(f'Test Accuracy: {avg_acc * 100:.2f}%')
+
+def predict_email(model, email, vocab, min_len=5, threshold=0.7):
+    model.eval()
+    tokens = preprocess_text(email)
+    if len(tokens) < min_len:
+        tokens += ['<pad>'] * (min_len - len(tokens))
+    indices = [vocab[token] for token in tokens]
+    tensor = torch.LongTensor(indices).unsqueeze(1)
+    with torch.no_grad():
+        prediction = model(tensor)
+    print(f"Prediction Score: {prediction.item()}")  
+    return 'phishing' if prediction.item() > threshold else 'legitimate'
+
+if __name__ == '__main__':
+    email_text = input("Enter email text for phishing detection:\n")
+    result = predict_email(model, email_text, vocab)
+    print(f"This email is likely: {result}")

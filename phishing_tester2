@@ -1,0 +1,172 @@
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import nltk
+import re
+import pandas as pd
+from torch.utils.data import DataLoader, Dataset
+from torchtext.vocab import build_vocab_from_iterator
+from torch.nn.utils.rnn import pad_sequence
+from sklearn.model_selection import train_test_split
+import kagglehub
+import os
+
+# Download NLTK data
+nltk.download('stopwords')
+
+# Step 1: Download the Kaggle dataset
+path = "datasets"
+#print("Path to dataset files:", path)
+
+# Step 2: Load the dataset
+dataset_path = os.path.join(path, 'phishing_email.csv')  # Replace with actual filename
+df = pd.read_csv(dataset_path)
+
+# Step 3: Preprocess the dataset
+# Assuming the dataset has columns 'EmailText' and 'Label'
+df = df.rename(columns={'EmailText': 'text', 'Label': 'label'})
+df = df.dropna(subset=['text', 'label'])
+
+# Standardize labels
+df['label'] = df['label'].str.lower()
+df['label'] = df['label'].replace({'spam': 'phishing', 'ham': 'legitimate'})
+# Check the distribution
+print(df['label'].value_counts())
+
+# Step 4: Preprocessing function
+def preprocess_text(text):
+    text = re.sub(r'[^a-zA-Z\s]', '', str(text)).lower()
+    tokens = text.split()
+    stop_words = set(nltk.corpus.stopwords.words('english'))
+    tokens = [word for word in tokens if word not in stop_words]
+    stemmer = nltk.stem.SnowballStemmer('english')
+    tokens = [stemmer.stem(word) for word in tokens]
+    return tokens
+
+def yield_tokens(data_iter):
+    for text in data_iter:
+        tokens = preprocess_text(text)
+        yield tokens
+
+# Step 5: Build the vocabulary
+vocab = build_vocab_from_iterator(yield_tokens(df['text']), specials=["<unk>", "<pad>"])
+vocab.set_default_index(vocab["<unk>"])
+
+# Step 6: Create Dataset and DataLoader
+class EmailDataset(Dataset):
+    def __init__(self, texts, labels, vocab):
+        self.texts = texts.reset_index(drop=True)
+        self.labels = labels.reset_index(drop=True)
+        self.vocab = vocab
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        tokens = preprocess_text(self.texts[idx])
+        indices = [self.vocab[token] for token in tokens]
+        label = 1.0 if self.labels[idx] == 'phishing' else 0.0
+        return torch.tensor(indices, dtype=torch.long), torch.tensor(label, dtype=torch.float)
+
+def collate_batch(batch):
+    text_list, label_list = [], []
+    for (_text, _label) in batch:
+        text_list.append(_text)
+        label_list.append(_label)
+    text_list = pad_sequence(text_list, padding_value=vocab['<pad>'])
+    label_list = torch.stack(label_list)
+    return text_list, label_list
+
+# Step 7: Split the dataset
+train_texts, test_texts, train_labels, test_labels = train_test_split(
+    df['text'], df['label'], test_size=0.2, random_state=42, stratify=df['label']
+)
+
+# Step 8: Create DataLoaders
+BATCH_SIZE = 32
+train_dataset = EmailDataset(train_texts, train_labels, vocab)
+test_dataset = EmailDataset(test_texts, test_labels, vocab)
+
+train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, collate_fn=collate_batch)
+test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, collate_fn=collate_batch)
+
+# Step 9: Define the model
+class PhishingDetector(nn.Module):
+    def __init__(self, vocab_size, embedding_dim, hidden_dim, output_dim, padding_idx):
+        super(PhishingDetector, self).__init__()
+        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=padding_idx)
+        self.fc = nn.Sequential(
+            nn.Linear(embedding_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, output_dim)
+        )
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, text):
+        embedded = self.embedding(text)
+        embedded = embedded.mean(dim=0)
+        output = self.fc(embedded)
+        return self.sigmoid(output).squeeze()
+
+# Step 10: Instantiate the model
+INPUT_DIM = len(vocab)
+EMBEDDING_DIM = 100
+HIDDEN_DIM = 64
+OUTPUT_DIM = 1
+PADDING_IDX = vocab['<pad>']
+
+model = PhishingDetector(INPUT_DIM, EMBEDDING_DIM, HIDDEN_DIM, OUTPUT_DIM, PADDING_IDX)
+
+optimizer = optim.Adam(model.parameters())
+criterion = nn.BCELoss()
+
+# Step 11: Train the model
+NUM_EPOCHS = 5
+
+model.train()
+for epoch in range(NUM_EPOCHS):
+    epoch_loss = 0
+    for text, labels in train_loader:
+        optimizer.zero_grad()
+        predictions = model(text)
+        loss = criterion(predictions, labels)
+        loss.backward()
+        optimizer.step()
+        epoch_loss += loss.item()
+    avg_loss = epoch_loss / len(train_loader)
+    print(f'Epoch {epoch+1}, Loss: {avg_loss:.4f}')
+
+# Step 12: Evaluate the model
+def binary_accuracy(preds, y):
+    rounded_preds = torch.round(preds)
+    correct = (rounded_preds == y).float()
+    acc = correct.sum() / len(correct)
+    return acc
+
+model.eval()
+with torch.no_grad():
+    epoch_acc = 0
+    for text, labels in test_loader:
+        predictions = model(text)
+        acc = binary_accuracy(predictions, labels)
+        epoch_acc += acc.item()
+    avg_acc = epoch_acc / len(test_loader)
+    print(f'Test Accuracy: {avg_acc * 100:.2f}%')
+
+# Step 13: Prediction function
+def predict_email(model, email, vocab, min_len=5):
+    model.eval()
+    tokens = preprocess_text(email)
+    if len(tokens) < min_len:
+        tokens += ['<pad>'] * (min_len - len(tokens))
+    indices = [vocab[token] for token in tokens]
+    tensor = torch.tensor(indices, dtype=torch.long).unsqueeze(1)
+    with torch.no_grad():
+        prediction = model(tensor)
+    return 'phishing' if prediction.item() > 0.5 else 'legitimate'
+
+# Interactive prediction
+if __name__ == '__main__':
+    email_text = input("Enter email text for phishing detection:\n")
+    result = predict_email(model, email_text, vocab)
+    print(f"This email is likely: {result}")
