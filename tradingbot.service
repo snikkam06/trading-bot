@@ -1,0 +1,25 @@
+[Unit]
+Description=Lumibot Trading Bot
+After=network.target
+
+[Service]
+# User and Group (defaults to ubuntu on AWS)
+User=ubuntu
+Group=ubuntu
+
+# Update this path to where you clone the repo on EC2
+WorkingDirectory=/home/ubuntu/trading-bot/trading-bot
+
+# Path to the venv python and the main script
+ExecStart=/home/ubuntu/trading-bot/trading-bot/venv/bin/python main.py
+
+# Restart policy
+Restart=always
+RestartSec=5
+
+# Environment Variables (You can also put these in this file, but it's better to use a .env file)
+# Environment=ALPACA_API_KEY=your_key_here
+# Environment=ALPACA_API_SECRET=your_secret_here
+
+[Install]
+WantedBy=multi-user.target
